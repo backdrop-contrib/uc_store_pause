@@ -1,0 +1,585 @@
+<?php
+/**
+ * @file
+ * Temporarily stops online orders in an Ubercart store for a set period.
+ */
+
+/**
+ * Implements hook_config_info().
+ */
+function uc_store_pause_config_info() {
+  $prefixes['uc_store_pause.settings'] = array(
+    'label' => t('Store pause settings'),
+    'group' => t('Configuration'),
+  );
+  return $prefixes;
+}
+
+/**
+ * Implements hook_permission().
+ */
+function uc_store_pause_permission() {
+  return array(
+    'bypass store pause' => array(
+      'title' => t('Bypass store pause'),
+      'description' => t('Add to cart and check out while the store is paused, for testing.'),
+      'restrict access' => TRUE,
+    ),
+  );
+}
+
+/**
+ * Implements hook_menu().
+ */
+function uc_store_pause_menu() {
+  $items['admin/store/settings/pause'] = array(
+    'title' => 'Store pause',
+    'description' => 'Temporarily stop online orders for a set period.',
+    'page callback' => 'backdrop_get_form',
+    'page arguments' => array('uc_store_pause_settings_form'),
+    'access arguments' => array('administer store'),
+    'file' => 'uc_store_pause.admin.inc',
+  );
+  return $items;
+}
+
+/**
+ * Returns the time zone the start and end times are entered in.
+ */
+function uc_store_pause_timezone() {
+  $timezone = config_get('system.date', 'default_timezone');
+  return $timezone ? $timezone : date_default_timezone_get();
+}
+
+/**
+ * Converts a stored start or end time to a Unix timestamp.
+ *
+ * @param string $value
+ *   A date and time as "Y-m-d H:i", in the site's default time zone.
+ *
+ * @return int|null
+ *   The timestamp, or NULL if the value is empty or invalid.
+ */
+function uc_store_pause_timestamp($value) {
+  if (empty($value)) {
+    return NULL;
+  }
+  try {
+    $date = new DateTime($value, new DateTimeZone(uc_store_pause_timezone()));
+  }
+  catch (Exception $e) {
+    return NULL;
+  }
+  return $date->getTimestamp();
+}
+
+/**
+ * Returns the timestamps of the current or next pause.
+ *
+ * With "repeat every year", the stored dates are one occurrence; they are
+ * moved by whole years to the occurrence that has not yet ended. Windows that
+ * cross New Year (start in one year, end in the next) work.
+ *
+ * @param int $time
+ *   (optional) The time to check against. Defaults to the current time.
+ *
+ * @return array
+ *   Keyed 'notice', 'start', 'opening' and 'end'; each a timestamp or NULL.
+ */
+function uc_store_pause_times($time = NULL) {
+  $time = isset($time) ? $time : time();
+  $config = config('uc_store_pause.settings');
+  $values = array(
+    'notice' => $config->get('notice_start'),
+    'start' => $config->get('start'),
+    'opening' => $config->get('opening_start'),
+    'end' => $config->get('end'),
+  );
+  if (!$config->get('repeat_yearly') || empty($values['start']) || empty($values['end'])) {
+    return array_map('uc_store_pause_timestamp', $values);
+  }
+
+  $base_year = (int) substr($values['start'], 0, 4);
+  $this_year = (int) format_date($time, 'custom', 'Y', uc_store_pause_timezone());
+  // The occurrence that started last year may still be running.
+  for ($year = $this_year - 1; $year <= $this_year + 1; $year++) {
+    $times = array();
+    foreach ($values as $key => $value) {
+      $times[$key] = uc_store_pause_timestamp(_uc_store_pause_shift_year($value, $year - $base_year));
+    }
+    if ($times['end'] > $time) {
+      break;
+    }
+  }
+  return $times;
+}
+
+/**
+ * Moves a stored "Y-m-d H:i" value by a number of years.
+ *
+ * 29 February in a non-leap year becomes 1 March.
+ */
+function _uc_store_pause_shift_year($value, $years) {
+  if (empty($value)) {
+    return '';
+  }
+  return sprintf('%04d', (int) substr($value, 0, 4) + $years) . substr($value, 4);
+}
+
+/**
+ * Determines whether the store is paused.
+ *
+ * This is the single source of truth. It ignores the bypass permission; use
+ * uc_store_pause_applies() to decide whether to block the current user.
+ *
+ * @param int $time
+ *   (optional) The time to check. Defaults to the current time.
+ *
+ * @return bool
+ *   TRUE if the pause is enabled and $time is inside its window.
+ */
+function uc_store_pause_is_active($time = NULL) {
+  if (!config_get('uc_store_pause.settings', 'enabled')) {
+    return FALSE;
+  }
+  $time = isset($time) ? $time : time();
+  $times = uc_store_pause_times($time);
+  if ($times['start'] !== NULL && $time < $times['start']) {
+    return FALSE;
+  }
+  if ($times['end'] !== NULL && $time >= $times['end']) {
+    return FALSE;
+  }
+  return TRUE;
+}
+
+/**
+ * Returns the store's phase.
+ *
+ * @param int $time
+ *   (optional) The time to check. Defaults to the current time.
+ *
+ * @return string
+ *   - 'notice': open, showing the advance notice before the pause.
+ *   - 'paused': paused.
+ *   - 'reopening': still paused, showing the reopening message.
+ *   - 'open': none of these.
+ */
+function uc_store_pause_phase($time = NULL) {
+  $time = isset($time) ? $time : time();
+  if (!config_get('uc_store_pause.settings', 'enabled')) {
+    return 'open';
+  }
+  $times = uc_store_pause_times($time);
+  if (uc_store_pause_is_active($time)) {
+    return ($times['opening'] !== NULL && $time >= $times['opening']) ? 'reopening' : 'paused';
+  }
+  if ($times['notice'] !== NULL && $times['start'] !== NULL && $time >= $times['notice'] && $time < $times['start']) {
+    return 'notice';
+  }
+  return 'open';
+}
+
+/**
+ * Returns the time the store next closes or reopens.
+ *
+ * @return int|null
+ *   A timestamp, or NULL if nothing is scheduled.
+ */
+function uc_store_pause_next_change() {
+  if (!config_get('uc_store_pause.settings', 'enabled')) {
+    return NULL;
+  }
+  $now = time();
+  $times = uc_store_pause_times($now);
+  if ($times['start'] !== NULL && $now < $times['start']) {
+    return $times['start'];
+  }
+  if ($times['end'] !== NULL && $now < $times['end']) {
+    return $times['end'];
+  }
+  return NULL;
+}
+
+/**
+ * Determines whether the pause blocks a user.
+ *
+ * @param object $account
+ *   (optional) The user to check. Defaults to the current user.
+ *
+ * @return bool
+ *   TRUE if the store is paused and the user cannot bypass it.
+ */
+function uc_store_pause_applies($account = NULL) {
+  return uc_store_pause_is_active() && !user_access('bypass store pause', $account);
+}
+
+/**
+ * Returns the paths that are closed while the store is paused.
+ *
+ * The checkout completion page and payment gateway callbacks are deliberately
+ * not here, so a payment started before the pause can still finish.
+ */
+function uc_store_pause_blocked_paths() {
+  return array('cart', 'cart/checkout', 'cart/checkout/review');
+}
+
+/**
+ * Determines whether a system path is closed while the store is paused.
+ *
+ * The path is matched by its menu router item, not as typed. The router falls
+ * back to the nearest parent path, so "cart/checkout/anything" is served by the
+ * checkout page and must be closed with it.
+ *
+ * Pages the site owner listed under "Also close these pages" are matched too,
+ * by system path or alias.
+ *
+ * @param string $path
+ *   A system path (not an alias).
+ *
+ * @return bool
+ *   TRUE if the path is served by one of uc_store_pause_blocked_paths(), or
+ *   matches one of the extra paths.
+ */
+function uc_store_pause_path_is_blocked($path) {
+  $blocked = uc_store_pause_blocked_paths();
+  if (in_array($path, $blocked, TRUE)) {
+    return TRUE;
+  }
+  $item = menu_get_item($path);
+  if ($item && in_array($item['path'], $blocked, TRUE)) {
+    return TRUE;
+  }
+  return uc_store_pause_path_matches_extra($path, (string) config_get('uc_store_pause.settings', 'extra_paths'));
+}
+
+/**
+ * Determines whether a system path matches a list of extra paths to close.
+ *
+ * @param string $path
+ *   A system path (not an alias).
+ * @param string $patterns
+ *   One path per line; "*" is a wildcard, as in block visibility settings.
+ *
+ * @return bool
+ *   TRUE if the path or its alias matches one of the patterns.
+ */
+function uc_store_pause_path_matches_extra($path, $patterns) {
+  if (trim($patterns) === '') {
+    return FALSE;
+  }
+  $patterns = backdrop_strtolower($patterns);
+  $path = backdrop_strtolower($path);
+  if (backdrop_match_path($path, $patterns)) {
+    return TRUE;
+  }
+  $alias = backdrop_strtolower(backdrop_get_path_alias($path));
+  return $alias != $path && backdrop_match_path($alias, $patterns);
+}
+
+/**
+ * Returns the customer-facing message, sanitised for output.
+ */
+function uc_store_pause_cart_message() {
+  return check_plain(config_get('uc_store_pause.settings', 'cart_message'));
+}
+
+/**
+ * Tells a user with the bypass permission that customers are blocked.
+ */
+function uc_store_pause_bypass_warning() {
+  backdrop_set_message(t('The store is paused: customers cannot add to cart or check out. You can, because you have the %permission permission.', array('%permission' => t('Bypass store pause'))), 'warning', FALSE);
+}
+
+/**
+ * Implements hook_init().
+ */
+function uc_store_pause_init() {
+  uc_store_pause_check_state();
+
+  if (!uc_store_pause_is_active() || !uc_store_pause_path_is_blocked(current_path())) {
+    return;
+  }
+  if (user_access('bypass store pause')) {
+    uc_store_pause_bypass_warning();
+    return;
+  }
+
+  backdrop_set_message(uc_store_pause_cart_message(), 'warning', FALSE);
+  $redirect = config_get('uc_store_pause.settings', 'redirect_path');
+  if (empty($redirect) || uc_store_pause_path_is_blocked(backdrop_get_normal_path($redirect))) {
+    $redirect = '<front>';
+  }
+  // backdrop_goto() prefers ?destination=, which could point back here.
+  unset($_GET['destination']);
+  backdrop_goto($redirect);
+}
+
+/**
+ * Implements hook_uc_add_to_cart().
+ */
+function uc_store_pause_uc_add_to_cart($nid, $qty, $data) {
+  if (uc_store_pause_applies()) {
+    return array(
+      array(
+        'success' => FALSE,
+        'message' => uc_store_pause_cart_message(),
+      ),
+    );
+  }
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for uc_product_add_to_cart_form().
+ */
+function uc_store_pause_form_uc_product_add_to_cart_form_alter(&$form, &$form_state) {
+  _uc_store_pause_alter_cart_form($form);
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for uc_catalog_buy_it_now_form().
+ */
+function uc_store_pause_form_uc_catalog_buy_it_now_form_alter(&$form, &$form_state) {
+  _uc_store_pause_alter_cart_form($form);
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for uc_product_kit_add_to_cart_form().
+ */
+function uc_store_pause_form_uc_product_kit_add_to_cart_form_alter(&$form, &$form_state) {
+  _uc_store_pause_alter_cart_form($form);
+}
+
+/**
+ * Implements hook_form_BASE_FORM_ID_alter() for uc_product_kit_buy_it_now_form().
+ */
+function uc_store_pause_form_uc_product_kit_buy_it_now_form_alter(&$form, &$form_state) {
+  _uc_store_pause_alter_cart_form($form);
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for uc_cart_checkout_form().
+ */
+function uc_store_pause_form_uc_cart_checkout_form_alter(&$form, &$form_state) {
+  $form['#validate'][] = 'uc_store_pause_checkout_validate';
+}
+
+/**
+ * Implements hook_form_FORM_ID_alter() for uc_cart_checkout_review_form().
+ */
+function uc_store_pause_form_uc_cart_checkout_review_form_alter(&$form, &$form_state) {
+  $form['#validate'][] = 'uc_store_pause_checkout_validate';
+}
+
+/**
+ * Form validation handler: refuses checkout while the store is paused.
+ *
+ * The cart and checkout pages are already redirected; this also closes any
+ * other route that serves the checkout forms, and a form loaded before the
+ * pause began and submitted after it.
+ */
+function uc_store_pause_checkout_validate($form, &$form_state) {
+  if (uc_store_pause_applies()) {
+    form_set_error('', uc_store_pause_cart_message());
+  }
+}
+
+/**
+ * Replaces an add to cart or buy it now form with a notice.
+ */
+function _uc_store_pause_alter_cart_form(&$form) {
+  if (!uc_store_pause_is_active()) {
+    return;
+  }
+  if (user_access('bypass store pause')) {
+    uc_store_pause_bypass_warning();
+    return;
+  }
+  // Even when the form is left visible, hook_uc_add_to_cart() refuses it.
+  if (!config_get('uc_store_pause.settings', 'hide_add_to_cart')) {
+    return;
+  }
+  foreach (element_children($form) as $key) {
+    $form[$key]['#access'] = FALSE;
+  }
+  $form['uc_store_pause_notice'] = array(
+    '#type' => 'markup',
+    '#markup' => '<p class="uc-store-pause-form-notice">' . uc_store_pause_cart_message() . '</p>',
+  );
+}
+
+/**
+ * Implements hook_block_view_MODULE_DELTA_alter() for the cart block.
+ */
+function uc_store_pause_block_view_uc_cart_cart_alter(&$data, $block) {
+  if (uc_store_pause_applies() && config_get('uc_store_pause.settings', 'hide_cart_block')) {
+    $data['title'] = '';
+    $data['content'] = array('#markup' => '');
+  }
+}
+
+/**
+ * Implements hook_preprocess_block().
+ *
+ * Layouts print a block's wrapper even when its content is emptied, so hide
+ * the cart block's wrapper as well.
+ */
+function uc_store_pause_preprocess_block(&$variables) {
+  $block = $variables['block'];
+  if ($block->module == 'uc_cart' && $block->delta == 'cart' && uc_store_pause_applies() && config_get('uc_store_pause.settings', 'hide_cart_block')) {
+    $variables['classes'][] = 'uc-store-pause-hidden';
+    backdrop_add_css(backdrop_get_path('module', 'uc_store_pause') . '/css/uc_store_pause.css');
+  }
+}
+
+/**
+ * Implements hook_block_info().
+ */
+function uc_store_pause_block_info() {
+  $blocks['notice'] = array(
+    'info' => t('Store pause notice'),
+    'description' => t('Shows the store pause messages: advance notice, paused, and reopening soon.'),
+  );
+  return $blocks;
+}
+
+/**
+ * Implements hook_block_view().
+ */
+function uc_store_pause_block_view($delta = '', $settings = array(), $contexts = array()) {
+  if ($delta != 'notice') {
+    return array();
+  }
+  $phase = uc_store_pause_phase();
+  if ($phase == 'open') {
+    return array();
+  }
+  $config = config('uc_store_pause.settings');
+  $keys = array('notice' => 'advance', 'paused' => 'banner', 'reopening' => 'opening');
+  $key = $keys[$phase];
+  // With no reopening message, the banner carries on until the end.
+  if ($key == 'opening' && trim($config->get('opening_message')) === '') {
+    $key = 'banner';
+  }
+  $message = $config->get($key . '_message');
+  if (trim($message) === '') {
+    return array();
+  }
+  $format = $config->get($key . '_format');
+  // Filter first, then replace tokens: token values are sanitised, and the
+  // countdown token's markup must not be stripped by the text format.
+  $message = check_markup($message, $format ? $format : NULL);
+  $message = token_replace($message, array(), array('clear' => TRUE));
+  $path = backdrop_get_path('module', 'uc_store_pause');
+  return array(
+    'subject' => NULL,
+    'content' => array(
+      '#type' => 'container',
+      '#attributes' => array('class' => array('uc-store-pause-notice', 'uc-store-pause-notice--' . $phase)),
+      '#attached' => array(
+        'css' => array($path . '/css/uc_store_pause.css'),
+        'js' => array($path . '/js/uc_store_pause.countdown.js'),
+      ),
+      'message' => array(
+        '#markup' => $message,
+      ),
+    ),
+  );
+}
+
+/**
+ * Implements hook_token_info().
+ */
+function uc_store_pause_token_info() {
+  $type = array(
+    'name' => t('Store pause'),
+    'description' => t('Tokens for the store pause messages.'),
+  );
+  $tokens['start'] = array(
+    'name' => t('Start'),
+    'description' => t('When the store pause starts (the current or next one, if it repeats every year).'),
+    'type' => 'date',
+  );
+  $tokens['end'] = array(
+    'name' => t('End'),
+    'description' => t('When the store reopens.'),
+    'type' => 'date',
+  );
+  $tokens['countdown'] = array(
+    'name' => t('Countdown'),
+    'description' => t('A live countdown to the start (before the pause) or to the end (during it). Works in the banner messages only.'),
+  );
+  return array(
+    'types' => array('store-pause' => $type),
+    'tokens' => array('store-pause' => $tokens),
+  );
+}
+
+/**
+ * Implements hook_tokens().
+ */
+function uc_store_pause_tokens($type, $tokens, array $data = array(), array $options = array()) {
+  $replacements = array();
+  if ($type != 'store-pause') {
+    return $replacements;
+  }
+  $times = uc_store_pause_times();
+  $langcode = isset($options['language']) ? $options['language']->langcode : NULL;
+
+  foreach ($tokens as $name => $original) {
+    switch ($name) {
+      case 'start':
+      case 'end':
+        $replacements[$original] = $times[$name] ? format_date($times[$name], 'long', '', uc_store_pause_timezone(), $langcode) : '';
+        break;
+
+      case 'countdown':
+        $target = uc_store_pause_next_change();
+        if (!$target) {
+          $replacements[$original] = '';
+          break;
+        }
+        // Shown as-is if JavaScript is off; the script replaces it at once,
+        // so a cached page does not show a stale figure.
+        $fallback = format_interval(max(0, $target - time()), 2, $langcode);
+        if (empty($options['sanitize'])) {
+          $replacements[$original] = $fallback;
+        }
+        else {
+          $replacements[$original] = '<span class="uc-store-pause-countdown" data-uc-store-pause-target="' . (int) $target . '">' . check_plain($fallback) . '</span>';
+        }
+        break;
+    }
+  }
+
+  // Chained date tokens, e.g. [store-pause:start:custom:j F].
+  foreach (array('start', 'end') as $name) {
+    if ($times[$name] && ($date_tokens = token_find_with_prefix($tokens, $name))) {
+      $replacements += token_generate('date', $date_tokens, array('date' => $times[$name]), $options);
+    }
+  }
+  return $replacements;
+}
+
+/**
+ * Implements hook_cron().
+ */
+function uc_store_pause_cron() {
+  uc_store_pause_check_state();
+}
+
+/**
+ * Clears the page cache when the phase changes.
+ *
+ * Cached pages would otherwise go on showing (or not showing) the notice, the
+ * banner and the add to cart buttons. Called from cron and on every uncached
+ * request.
+ */
+function uc_store_pause_check_state() {
+  $phase = uc_store_pause_phase();
+  if (state_get('uc_store_pause_phase') !== $phase) {
+    state_set('uc_store_pause_phase', $phase);
+    cache_clear_all();
+    watchdog('uc_store_pause', 'Store pause phase is now %phase.', array('%phase' => $phase));
+  }
+}

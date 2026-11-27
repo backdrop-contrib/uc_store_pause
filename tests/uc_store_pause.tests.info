@@ -1,0 +1,5 @@
+[UcStorePauseTestCase]
+name = Store pause
+description = Pauses the store: window logic, add to cart refused, cart and checkout redirected, bypass permission, settings form.
+group = Ubercart
+file = uc_store_pause.test

@@ -1,0 +1,33 @@
+/**
+ * @file
+ * Default styles for Store pause. Themes can override any of these.
+ */
+
+.uc-store-pause-notice {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0.75em 1em;
+  background: #fff4d6;
+  border-bottom: 1px solid #e0c46c;
+  color: #3d3000;
+  text-align: center;
+}
+
+.uc-store-pause-notice p:last-child {
+  margin-bottom: 0;
+}
+
+.uc-store-pause-form-notice {
+  font-style: italic;
+}
+
+/* The Ubercart cart block while the store is paused. */
+.uc-store-pause-hidden {
+  display: none;
+}
+
+/* Live countdown: fixed-width digits stop the text jittering each second. */
+.uc-store-pause-countdown {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

@@ -1,0 +1,414 @@
+<?php
+/**
+ * @file
+ * Tests for Store pause.
+ */
+
+require_once backdrop_get_path('module', 'uc_store') . '/tests/test_helper.inc';
+
+/**
+ * Tests pausing the store.
+ */
+class UcStorePauseTestCase extends UbercartTestHelper {
+
+  /**
+   * The default cart message.
+   *
+   * @var string
+   */
+  protected $cartMessage;
+
+  /**
+   * {@inheritdoc}
+   */
+  protected function setUp($modules = array(), $permissions = array()) {
+    parent::setUp(array_merge(array('uc_store_pause'), $modules), $permissions);
+    $this->cartMessage = config_get('uc_store_pause.settings', 'cart_message');
+  }
+
+  /**
+   * Formats a timestamp as a stored start or end value.
+   */
+  protected function storeTime($timestamp) {
+    $date = new DateTime('@' . $timestamp);
+    $date->setTimezone(new DateTimeZone(uc_store_pause_timezone()));
+    return $date->format('Y-m-d H:i');
+  }
+
+  /**
+   * Sets the pause window and switch.
+   */
+  protected function setPause($enabled, $start = '', $end = '') {
+    config('uc_store_pause.settings')
+      ->set('enabled', $enabled)
+      ->set('start', $start)
+      ->set('end', $end)
+      ->save();
+  }
+
+  /**
+   * Tests the window logic and the cached-state check.
+   */
+  public function testWindow() {
+    $this->setPause(FALSE);
+    $this->assertFalse(uc_store_pause_is_active(), 'Not paused when disabled.');
+
+    $this->setPause(TRUE);
+    $this->assertTrue(uc_store_pause_is_active(), 'Paused when enabled with no start or end.');
+
+    $this->setPause(TRUE, $this->storeTime(REQUEST_TIME + 3600), $this->storeTime(REQUEST_TIME + 7200));
+    $this->assertFalse(uc_store_pause_is_active(), 'Not paused before the window.');
+    $this->assertEqual(uc_store_pause_next_change(), uc_store_pause_timestamp($this->storeTime(REQUEST_TIME + 3600)), 'Next change is the start.');
+
+    $this->setPause(TRUE, $this->storeTime(REQUEST_TIME - 7200), $this->storeTime(REQUEST_TIME - 3600));
+    $this->assertFalse(uc_store_pause_is_active(), 'Not paused after the window.');
+
+    $this->setPause(TRUE, $this->storeTime(REQUEST_TIME - 3600), $this->storeTime(REQUEST_TIME + 3600));
+    $this->assertTrue(uc_store_pause_is_active(), 'Paused inside the window.');
+
+    $this->setPause(TRUE, '', $this->storeTime(REQUEST_TIME + 3600));
+    $this->assertTrue(uc_store_pause_is_active(), 'Paused with only an end time.');
+
+    // The stored state follows the active state, as cron would update it.
+    state_set('uc_store_pause_phase', 'open');
+    uc_store_pause_check_state();
+    $this->assertIdentical(state_get('uc_store_pause_phase'), 'paused', 'State updated when the store closes.');
+    $this->setPause(FALSE);
+    uc_store_pause_check_state();
+    $this->assertIdentical(state_get('uc_store_pause_phase'), 'open', 'State updated when the store opens.');
+  }
+
+  /**
+   * Tests that adding to cart is refused while paused.
+   */
+  public function testAddToCartRejected() {
+    $this->backdropLogin($this->customer);
+    $this->setPause(TRUE);
+
+    // Buttons replaced by the notice.
+    $this->backdropGet('node/' . $this->product->nid);
+    $this->assertNoFieldById('edit-submit-' . $this->product->nid, NULL, 'Add to cart button is hidden.');
+    $this->assertText($this->cartMessage, 'Notice shown instead of the button.');
+
+    // With the button left visible, the add is still refused.
+    config_set('uc_store_pause.settings', 'hide_add_to_cart', FALSE);
+    $this->backdropPost('node/' . $this->product->nid, array(), t('Add to cart'));
+    $this->assertText($this->cartMessage, 'Add to cart refused.');
+    $this->assertNoText(t('added to your shopping cart'), 'Product not added.');
+
+    // Open again: adding works.
+    $this->setPause(FALSE);
+    $this->backdropPost('node/' . $this->product->nid, array(), t('Add to cart'));
+    $this->assertNoText($this->cartMessage, 'No pause message when open.');
+    $this->assertText($this->product->title, 'Product added when open.');
+  }
+
+  /**
+   * Tests the cart and checkout redirects, and the paths left open.
+   */
+  public function testCartRedirects() {
+    $this->backdropLogin($this->customer);
+    $this->backdropPost('node/' . $this->product->nid, array(), t('Add to cart'));
+    $this->setPause(TRUE);
+
+    foreach (array('cart', 'cart/checkout', 'cart/checkout/review') as $path) {
+      $this->backdropGet($path);
+      $this->assertUrl('<front>', array(), format_string('@path redirects to the front page.', array('@path' => $path)));
+      $this->assertText($this->cartMessage, format_string('@path shows the cart message.', array('@path' => $path)));
+    }
+
+    // A custom redirect path.
+    $account_path = 'user/' . $this->customer->uid;
+    config_set('uc_store_pause.settings', 'redirect_path', $account_path);
+    $this->backdropGet('cart');
+    $this->assertUrl($account_path, array(), 'Redirects to the configured path.');
+
+    // The completion page and gateway callbacks are never closed, so a payment
+    // started before the pause can finish. (A full completion cannot be run
+    // through the UI here: the review page that leads to it is closed.)
+    $this->assertFalse(uc_store_pause_path_is_blocked('cart/checkout/complete'), 'Checkout completion is not blocked.');
+    $this->assertFalse(uc_store_pause_path_is_blocked('cart/checkout/complete/foo'), 'Paths below completion are not blocked.');
+    $this->assertFalse(uc_store_pause_path_is_blocked('uc_paypal/ipn'), 'IPN paths are not blocked.');
+
+    // The router serves cart/checkout/anything with the checkout page, so
+    // extra path segments must not get past the redirect.
+    foreach (array('cart/foo', 'cart/checkout/foo', 'cart/checkout/review/foo') as $path) {
+      $this->assertTrue(uc_store_pause_path_is_blocked($path), format_string('@path is blocked.', array('@path' => $path)));
+    }
+    config_set('uc_store_pause.settings', 'redirect_path', '<front>');
+    $this->backdropGet('cart/checkout/foo');
+    $this->assertUrl('<front>', array(), 'cart/checkout/foo redirects to the front page.');
+    $this->assertNoFieldByName('op', t('Review order'), 'No checkout form on cart/checkout/foo.');
+
+    // The checkout forms refuse to submit, whatever route serves them. The
+    // test process runs as uid 1, who bypasses the pause, so check as an
+    // anonymous customer.
+    $original_user = $GLOBALS['user'];
+    $GLOBALS['user'] = backdrop_anonymous_user();
+    form_clear_error();
+    $form_state = array();
+    uc_store_pause_checkout_validate(array(), $form_state);
+    $errors = form_get_errors();
+    $this->assertTrue($errors && in_array($this->cartMessage, $errors), 'Checkout form validation refuses while paused.');
+    form_clear_error();
+    $GLOBALS['user'] = $original_user;
+
+    // Extra pages to close, matched by alias with a wildcard, as on a live
+    // site using "products" and "product-page/*".
+    $alias = array('source' => 'node/' . $this->product->nid, 'alias' => 'product-page/test-print');
+    path_save($alias);
+    $this->backdropGet('node/' . $this->product->nid);
+    $this->assertUrl('node/' . $this->product->nid, array(), 'Product page open with no extra paths.');
+    config_set('uc_store_pause.settings', 'extra_paths', "products\nproduct-page/*");
+    foreach (array('node/' . $this->product->nid, 'product-page/test-print') as $path) {
+      $this->backdropGet($path);
+      $this->assertUrl('<front>', array(), format_string('Extra path @path redirects.', array('@path' => $path)));
+    }
+    $this->assertTrue(uc_store_pause_path_matches_extra('products', "products\nproduct-page/*"), 'Plain path matches.');
+    $this->assertFalse(uc_store_pause_path_matches_extra('user', "products\nproduct-page/*"), 'Other paths do not match.');
+    config_set('uc_store_pause.settings', 'extra_paths', '');
+
+    // Open again: the cart is reachable.
+    $this->setPause(FALSE);
+    $this->backdropGet('cart');
+    $this->assertUrl('cart', array(), 'Cart reachable when open.');
+    $GLOBALS['user'] = backdrop_anonymous_user();
+    form_clear_error();
+    uc_store_pause_checkout_validate(array(), $form_state);
+    $this->assertFalse(form_get_errors(), 'Checkout form validation passes when open.');
+    $GLOBALS['user'] = $original_user;
+  }
+
+  /**
+   * Tests the bypass permission.
+   */
+  public function testBypass() {
+    $tester = $this->backdropCreateUser(array('bypass store pause'));
+    $this->backdropLogin($tester);
+    $this->setPause(TRUE);
+
+    $this->backdropGet('node/' . $this->product->nid);
+    $this->assertFieldById('edit-submit-' . $this->product->nid, NULL, 'Add to cart button shown to a user with bypass.');
+    $this->assertText(t('The store is paused'), 'Bypass warning shown.');
+
+    $this->backdropPost('node/' . $this->product->nid, array(), t('Add to cart'));
+    $this->assertNoText($this->cartMessage, 'Add to cart not refused.');
+
+    $this->backdropGet('cart');
+    $this->assertUrl('cart', array(), 'Cart reachable with bypass.');
+    $this->assertText($this->product->title, 'Product is in the cart.');
+    $this->assertText(t('The store is paused'), 'Bypass warning shown on the cart.');
+  }
+
+  /**
+   * Tests the notice block content and the settings form.
+   */
+  public function testNoticeAndSettings() {
+    $this->setPause(FALSE);
+    $this->assertTrue(empty(uc_store_pause_block_view('notice')), 'No notice when open.');
+
+    $this->setPause(TRUE);
+    $block = uc_store_pause_block_view('notice');
+    $html = backdrop_render($block['content']);
+    $this->assertTrue(strpos($html, 'uc-store-pause-notice') !== FALSE, 'Notice rendered when paused.');
+    $this->assertTrue(strpos($html, check_plain(config_get('system.core', 'site_name'))) !== FALSE, 'Site name token replaced.');
+
+    $this->backdropLogin($this->adminUser);
+    $this->backdropGet('admin/store/settings/pause');
+    $this->assertText(t('The store is currently PAUSED.'), 'Status shows PAUSED.');
+
+    $edit = array(
+      'enabled' => FALSE,
+      'start[date]' => '2030-12-01',
+      'start[time]' => '00:00',
+      'end[date]' => '2030-11-01',
+      'end[time]' => '00:00',
+    );
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The end must be after the start.'), 'End before start rejected.');
+
+    $edit['end[date]'] = '2031-01-02';
+    $edit['redirect_path'] = 'cart';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The redirect path cannot be the cart or checkout'), 'Redirect to the cart rejected.');
+
+    $edit['redirect_path'] = 'https://example.com/';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('is not valid'), 'External redirect rejected.');
+
+    $edit['redirect_path'] = 'user/login';
+    $edit['extra_paths'] = 'user/*';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The redirect path cannot be one of the pages closed'), 'Redirect to a closed extra path rejected.');
+    $edit['extra_paths'] = '';
+
+    $edit['enabled'] = TRUE;
+    $edit['redirect_path'] = '<front>';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The store is currently OPEN.'), 'Status shows OPEN before the window.');
+    $this->assertText(t('It closes on'), 'Next change shown.');
+    // The form was saved by the child site; drop this process's cached copy.
+    backdrop_static_reset('config');
+    $this->assertEqual(config_get('uc_store_pause.settings', 'start'), '2030-12-01 00:00', 'Start saved.');
+    $this->assertEqual(config_get('uc_store_pause.settings', 'end'), '2031-01-02 00:00', 'End saved.');
+  }
+
+  /**
+   * Tests the advance notice phase, the tokens and the countdown.
+   */
+  public function testAdvanceNotice() {
+    $start = uc_store_pause_timestamp($this->storeTime(REQUEST_TIME + 3600));
+    $end = uc_store_pause_timestamp($this->storeTime(REQUEST_TIME + 7200));
+    config('uc_store_pause.settings')
+      ->set('enabled', TRUE)
+      ->set('notice_start', $this->storeTime(REQUEST_TIME - 3600))
+      ->set('start', $this->storeTime(REQUEST_TIME + 3600))
+      ->set('end', $this->storeTime(REQUEST_TIME + 7200))
+      ->set('advance_message', 'Last orders in [store-pause:countdown], closing [store-pause:start:custom:Y-m-d].')
+      ->set('banner_message', 'Back in [store-pause:countdown].')
+      ->save();
+
+    // Advance notice: store open, notice and countdown to the start.
+    $this->assertEqual(uc_store_pause_phase(), 'notice', 'Phase is notice before the start.');
+    $this->assertFalse(uc_store_pause_is_active(), 'Store still open during the notice.');
+    $block = uc_store_pause_block_view('notice');
+    $html = backdrop_render($block['content']);
+    $this->assertTrue(strpos($html, 'Last orders in') !== FALSE, 'Advance message shown.');
+    $this->assertTrue(strpos($html, 'data-uc-store-pause-target="' . $start . '"') !== FALSE, 'Countdown targets the start.');
+    $this->assertTrue(strpos($html, 'closing ' . date('Y-m-d', $start)) !== FALSE, 'Chained date token replaced.');
+
+    $this->backdropLogin($this->customer);
+    $this->backdropGet('node/' . $this->product->nid);
+    $this->assertFieldById('edit-submit-' . $this->product->nid, NULL, 'Add to cart still available during the notice.');
+
+    // Paused: banner, countdown to the end.
+    config_set('uc_store_pause.settings', 'start', $this->storeTime(REQUEST_TIME - 60));
+    $this->assertEqual(uc_store_pause_phase(), 'paused', 'Phase is paused inside the window.');
+    $block = uc_store_pause_block_view('notice');
+    $html = backdrop_render($block['content']);
+    $this->assertTrue(strpos($html, 'Back in') !== FALSE, 'Banner shown while paused.');
+    $this->assertTrue(strpos($html, 'data-uc-store-pause-target="' . $end . '"') !== FALSE, 'Countdown targets the end.');
+
+    // Notice time with no start is not a notice.
+    config_set('uc_store_pause.settings', 'start', '');
+    config_set('uc_store_pause.settings', 'enabled', FALSE);
+    $this->assertEqual(uc_store_pause_phase(), 'open', 'Open when disabled.');
+
+    // Validation.
+    $this->backdropLogin($this->adminUser);
+    $edit = array(
+      'notice_start[date]' => '2030-12-02',
+      'notice_start[time]' => '00:00',
+      'start[date]' => '2030-12-01',
+      'start[time]' => '00:00',
+    );
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The advance notice must start before the pause does.'), 'Notice after the start rejected.');
+    $edit['start[date]'] = '';
+    $edit['start[time]'] = '';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The advance notice needs a start time.'), 'Notice without a start rejected.');
+  }
+
+  /**
+   * Tests the reopening phase and its message.
+   */
+  public function testReopening() {
+    config('uc_store_pause.settings')
+      ->set('enabled', TRUE)
+      ->set('start', $this->storeTime(REQUEST_TIME - 7200))
+      ->set('opening_start', $this->storeTime(REQUEST_TIME - 3600))
+      ->set('end', $this->storeTime(REQUEST_TIME + 3600))
+      ->set('banner_message', 'Paused banner.')
+      ->set('opening_message', 'Open again in [store-pause:countdown].')
+      ->save();
+    $end = uc_store_pause_timestamp($this->storeTime(REQUEST_TIME + 3600));
+
+    $this->assertEqual(uc_store_pause_phase(), 'reopening', 'Phase is reopening.');
+    $this->assertTrue(uc_store_pause_is_active(), 'Store still paused while reopening.');
+    $block = uc_store_pause_block_view('notice');
+    $html = backdrop_render($block['content']);
+    $this->assertTrue(strpos($html, 'Open again in') !== FALSE, 'Reopening message shown.');
+    $this->assertTrue(strpos($html, 'data-uc-store-pause-target="' . $end . '"') !== FALSE, 'Countdown targets the reopening.');
+
+    config_set('uc_store_pause.settings', 'opening_message', '');
+    $block = uc_store_pause_block_view('notice');
+    $html = backdrop_render($block['content']);
+    $this->assertTrue(strpos($html, 'Paused banner.') !== FALSE, 'Banner kept when there is no reopening message.');
+
+    $this->backdropLogin($this->adminUser);
+    $edit = array(
+      'start[date]' => '2030-12-01',
+      'start[time]' => '00:00',
+      'opening_start[date]' => '2031-02-01',
+      'opening_start[time]' => '00:00',
+      'end[date]' => '2031-01-01',
+      'end[time]' => '00:00',
+    );
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('The reopening message must start during the pause.'), 'Reopening after the end rejected.');
+  }
+
+  /**
+   * Tests a pause that repeats every year.
+   */
+  public function testRepeatYearly() {
+    // Tickets on sale January to June: paused 1 July to 1 January, every year.
+    config('uc_store_pause.settings')
+      ->set('enabled', TRUE)
+      ->set('repeat_yearly', TRUE)
+      ->set('notice_start', '2020-06-15 00:00')
+      ->set('start', '2020-07-01 00:00')
+      ->set('opening_start', '2020-12-01 00:00')
+      ->set('end', '2021-01-01 00:00')
+      ->save();
+    $cases = array(
+      '2030-03-01 12:00' => 'open',
+      '2030-06-20 12:00' => 'notice',
+      '2030-08-01 12:00' => 'paused',
+      '2030-12-15 12:00' => 'reopening',
+      '2031-01-01 00:00' => 'open',
+    );
+    foreach ($cases as $date => $phase) {
+      $this->assertEqual(uc_store_pause_phase(uc_store_pause_timestamp($date)), $phase, format_string('Yearly: @date is @phase.', array('@date' => $date, '@phase' => $phase)));
+    }
+    $times = uc_store_pause_times(uc_store_pause_timestamp('2030-08-01 12:00'));
+    $this->assertEqual($times['start'], uc_store_pause_timestamp('2030-07-01 00:00'), 'Yearly: start moved to this year.');
+    $this->assertEqual($times['end'], uc_store_pause_timestamp('2031-01-01 00:00'), 'Yearly: end moved to next January.');
+
+    // A Christmas closure that crosses New Year.
+    config('uc_store_pause.settings')
+      ->set('notice_start', '2026-12-13 00:00')
+      ->set('start', '2026-12-20 17:00')
+      ->set('opening_start', '')
+      ->set('end', '2027-01-03 09:00')
+      ->save();
+    $this->assertEqual(uc_store_pause_phase(uc_store_pause_timestamp('2031-01-02 12:00')), 'paused', 'Christmas: paused on 2 January.');
+    $this->assertEqual(uc_store_pause_phase(uc_store_pause_timestamp('2031-12-15 12:00')), 'notice', 'Christmas: notice on 15 December.');
+    $this->assertEqual(uc_store_pause_phase(uc_store_pause_timestamp('2031-01-04 12:00')), 'open', 'Christmas: open on 4 January.');
+    $times = uc_store_pause_times(uc_store_pause_timestamp('2031-01-04 12:00'));
+    $this->assertEqual($times['start'], uc_store_pause_timestamp('2031-12-20 17:00'), 'Christmas: next start is this December.');
+
+    // Without the repeat, old dates are simply in the past.
+    config_set('uc_store_pause.settings', 'repeat_yearly', FALSE);
+    $this->assertEqual(uc_store_pause_phase(uc_store_pause_timestamp('2031-01-02 12:00')), 'open', 'One-off dates do not repeat.');
+
+    // Validation.
+    $this->backdropLogin($this->adminUser);
+    $edit = array(
+      'enabled' => TRUE,
+      'repeat_yearly' => TRUE,
+      'start[date]' => '2030-07-01',
+      'start[time]' => '00:00',
+      'end[date]' => '',
+      'end[time]' => '',
+    );
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('A pause that repeats every year needs a start and an end.'), 'Yearly without an end rejected.');
+    $edit['end[date]'] = '2031-07-02';
+    $edit['end[time]'] = '00:00';
+    $this->backdropPost('admin/store/settings/pause', $edit, t('Save configuration'));
+    $this->assertText(t('must be shorter than a year'), 'Yearly longer than a year rejected.');
+  }
+
+}

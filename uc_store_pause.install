@@ -1,0 +1,22 @@
+<?php
+/**
+ * @file
+ * Install and uninstall functions for Store pause.
+ */
+
+/**
+ * Implements hook_install().
+ */
+function uc_store_pause_install() {
+  // Core installs config/uc_store_pause.settings.json. Record the starting
+  // state so the first open/close change is detected.
+  state_set('uc_store_pause_phase', 'open');
+}
+
+/**
+ * Implements hook_uninstall().
+ */
+function uc_store_pause_uninstall() {
+  // Core removes the module's config files; state is ours to clean up.
+  state_del('uc_store_pause_phase');
+}

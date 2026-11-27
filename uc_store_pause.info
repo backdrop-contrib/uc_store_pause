@@ -1,0 +1,9 @@
+name = Store pause
+description = Temporarily stops online orders for a set period. Add to cart, the cart and checkout are closed; the rest of the site is unaffected.
+dependencies[] = uc_cart
+dependencies[] = uc_product
+package = Ubercart - extra
+backdrop = 1.x
+type = module
+
+configure = admin/store/settings/pause

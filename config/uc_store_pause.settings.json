@@ -1,0 +1,20 @@
+{
+    "_config_name": "uc_store_pause.settings",
+    "enabled": false,
+    "repeat_yearly": false,
+    "notice_start": "",
+    "start": "",
+    "opening_start": "",
+    "end": "",
+    "advance_message": "<strong>Online orders pause on [store-pause:start]</strong><br>Please place any orders in the next [store-pause:countdown].",
+    "advance_format": "",
+    "banner_message": "<strong>Online orders are paused</strong><br>We are not taking or dispatching online orders at the moment. Thank you for your patience, from all of us at [site:name].",
+    "banner_format": "",
+    "opening_message": "<strong>We reopen soon</strong><br>Online orders open again in [store-pause:countdown].",
+    "opening_format": "",
+    "cart_message": "Online orders are paused at the moment, so items cannot be added to the cart.",
+    "redirect_path": "<front>",
+    "extra_paths": "",
+    "hide_add_to_cart": true,
+    "hide_cart_block": true
+}
